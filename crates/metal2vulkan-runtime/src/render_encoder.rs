@@ -4509,6 +4509,12 @@ impl RenderCommandEncoder {
         // what the earlier draws left out of date in the shadow.
         if !draws.fetched.is_empty() && self.drew {
             self.owed |= !self.pixel_regions();
+            // On `feedback_loop` (`!own_inputs`) or non-region passes, keep conservative barrier
+            // owed; `own_inputs` single-layer single-sample passes check per-colour hazard cells
+            // in `in_place_ordered`.
+            if !self.own_inputs() || !self.pixel_regions() {
+                self.pixel_owed = true;
+            }
             if !self.shadowed.is_empty() {
                 for shadowed in &mut self.shadowed {
                     let hit = draws.fetched.iter().any(|&color| {
@@ -4522,18 +4528,6 @@ impl RenderCommandEncoder {
                         shadowed.barrier();
                     }
                 }
-            // On `feedback_loop` (`!own_inputs`) or non-region passes, keep conservative barrier
-            // owed; `own_inputs` single-layer single-sample passes check per-colour hazard cells
-            // in `in_place_ordered`.
-            if !self.own_inputs() || !self.pixel_regions() {
-                self.pixel_owed = true;
-            }
-            let fetched: Vec<u32> = (draws.fetched.iter())
-                .filter_map(|&color| self.pass.colors.get(color as usize)?.as_ref())
-                .map(|target| target.texture.hazard_id())
-                .collect();
-            for shadowed in (self.shadowed.iter_mut()).filter(|s| fetched.contains(&s.hazard)) {
-                shadowed.barrier();
             }
         }
         let reads = match self.facts.attachments {
@@ -7518,6 +7512,9 @@ mod away_layout_tests {
             None,
             Some(clear)
         ));
+    }
+}
+
 #[cfg(test)]
 mod render_table_reuse_tests {
     use super::Tables;
@@ -7541,6 +7538,9 @@ mod render_table_reuse_tests {
         assert_eq!(table.copied, 0);
         assert_eq!(table.memoryless, 0);
         assert!(Tables::default().buffers.is_empty());
+    }
+}
+
 /// Bitmask covering every cell of the 8x4 in-pass hazard grid.
 const ALL_CELLS: u32 = u32::MAX;
 
@@ -7649,6 +7649,9 @@ mod in_place_barrier_tests {
         assert!(needs_in_place_barrier(false, true, 0b1, 0b0001, &haz));
         // Non-region passes (layered or MSAA) ignore disjoint scissors.
         assert!(needs_in_place_barrier(false, false, 0b1, 0b0010, &haz));
+    }
+}
+
 /// Checks runtime preconditions for bounding fragment shadow copies of `slot` to `scissor +/- margin`.
 fn bounded_read_margin<'a>(
     draws: &Draws,

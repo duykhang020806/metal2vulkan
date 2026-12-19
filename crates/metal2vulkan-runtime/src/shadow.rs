@@ -634,6 +634,11 @@ mod away_ranges_tests {
         assert_eq!(
             away_ranges(&[(1, [0, 4])], &full_mip),
             vec![(true, (1, [0, 3])), (false, (1, [3, 4]))]
+        );
+    }
+}
+
+#[cfg(test)]
 mod bounded_tests {
     use super::{bounded_pixel, own_pixel, Area};
 
