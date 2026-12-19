@@ -954,8 +954,6 @@ pub(crate) const KEPT_DECODE_BYTES: u64 = 32 << 20;
 /// floor push-base reuse across larger pipeline sweeps even after specialized AIR entries rotate.
 pub(crate) const KEPT_PUSH_ENDS: usize = 128;
 
-/// What a [`StageEntries`] holds: its specialized entries, its plain answers, its module decodes,
-/// and its vertex push-end placements, each least recently used first, the bytes the entries and
 /// The most uniform-varying sets one [`StageEntries`] keeps: each entry is only the specialized
 /// stage key, stepped vertex parameter indices, the small `BTreeSet<VaryingKey>` result, and `Spent`,
 /// so keeping more than [`KEPT_ENTRIES`] avoids re-running `Uniformity::among_primitive` across
@@ -963,8 +961,8 @@ pub(crate) const KEPT_PUSH_ENDS: usize = 128;
 pub(crate) const KEPT_UNIFORM_VARYINGS: usize = 128;
 
 /// What a [`StageEntries`] holds: its specialized entries, its plain answers, its module decodes,
-/// and its vertex uniform-varying sets, each least recently used first, the bytes the entries and
-/// the decodes hold, and the totals its counts report.
+/// its vertex push-end placements, and its vertex uniform-varying sets, each least recently used
+/// first, the bytes the entries and the decodes hold, and the totals its counts report.
 #[derive(Default)]
 struct Kept {
     entries: Vec<StageEntry>,
