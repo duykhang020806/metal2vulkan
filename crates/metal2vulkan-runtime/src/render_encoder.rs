@@ -1331,6 +1331,58 @@ fn reached(t: &Target, reach: [u32; 2]) -> Reached<'_> {
     }
 }
 
+const INLINE_BARRIERS: usize = 12;
+
+/// Small stack-first buffer for per-pass image memory barriers, avoiding heap allocation on the
+/// common case of <= [`INLINE_BARRIERS`] moving attachments/resolves/stand-ins.
+struct InlineBarriers {
+    stack: [vk::ImageMemoryBarrier2<'static>; INLINE_BARRIERS],
+    len: usize,
+    spilled: Option<Vec<vk::ImageMemoryBarrier2<'static>>>,
+}
+
+impl InlineBarriers {
+    fn new() -> Self {
+        Self {
+            stack: [vk::ImageMemoryBarrier2::default(); INLINE_BARRIERS],
+            len: 0,
+            spilled: None,
+        }
+    }
+
+    fn push(&mut self, item: vk::ImageMemoryBarrier2<'static>) {
+        if let Some(vec) = &mut self.spilled {
+            vec.push(item);
+            return;
+        }
+        if self.len < INLINE_BARRIERS {
+            self.stack[self.len] = item;
+            self.len += 1;
+            return;
+        }
+        let mut vec = Vec::with_capacity(INLINE_BARRIERS * 2);
+        vec.extend_from_slice(&self.stack[..self.len]);
+        vec.push(item);
+        self.spilled = Some(vec);
+    }
+
+    fn extend(&mut self, iter: impl IntoIterator<Item = vk::ImageMemoryBarrier2<'static>>) {
+        for item in iter {
+            self.push(item);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.spilled.as_ref().map_or(self.len == 0, Vec::is_empty)
+    }
+
+    fn as_slice(&self) -> &[vk::ImageMemoryBarrier2<'static>] {
+        self.spilled
+            .as_deref()
+            .unwrap_or(&self.stack[..self.len])
+    }
+}
+
 /// Checks `descriptor` and records its pass's first barrier, where it has one; the visibility
 /// result buffer borrowed. The rendering begins later, at the encoder's first command that needs
 /// it ([`RenderCommandEncoder::rendering`]).
@@ -1537,16 +1589,14 @@ fn begin(
         return Ok((pass, command, visibility, defer, opens));
     }
     let earlier = [memory_barrier(Reach::Commands)];
-    let mut away: Vec<vk::ImageMemoryBarrier2> = (pass.targets())
-        .filter(|t| t.moves())
-        .map(|t| {
-            let old = match away_discards_old(t, &pass, true) {
-                true => vk::ImageLayout::UNDEFINED,
-                false => t.attachment.home,
-            };
-            t.barrier(old, t.layout)
-        })
-        .collect();
+    let mut away = InlineBarriers::new();
+    away.extend((pass.targets()).filter(|t| t.moves()).map(|t| {
+        let old = match away_discards_old(t, &pass, true) {
+            true => vk::ImageLayout::UNDEFINED,
+            false => t.attachment.home,
+        };
+        t.barrier(old, t.layout)
+    }));
     if pass.resolving {
         away.extend(
             (pass.resolves())
@@ -1578,11 +1628,11 @@ fn begin(
                 command,
                 &vk::DependencyInfo::default()
                     .memory_barriers(&earlier)
-                    .image_memory_barriers(&away),
+                    .image_memory_barriers(away.as_slice()),
             );
         }
         building.count(Metric::PassStartBarriers);
-        building.count_by(Metric::HomeMoves, home_moves(&away));
+        building.count_by(Metric::HomeMoves, home_moves(away.as_slice()));
     }
     // A stand-in the pass loads takes the plane's render area, after the barrier that ordered
     // the plane's earlier writes before it, and then moves to the attachment layout: a copy Metal
@@ -6245,16 +6295,14 @@ impl RenderCommandEncoder {
             return;
         }
         self.away_deferred = false;
-        let mut away: Vec<vk::ImageMemoryBarrier2> = (self.pass.targets())
-            .filter(|t| t.at_home)
-            .map(|t| {
-                let old = match away_discards_old(t, &self.pass, true) {
-                    true => vk::ImageLayout::UNDEFINED,
-                    false => t.attachment.home,
-                };
-                t.barrier(old, t.layout)
-            })
-            .collect();
+        let mut away = InlineBarriers::new();
+        away.extend((self.pass.targets()).filter(|t| t.at_home).map(|t| {
+            let old = match away_discards_old(t, &self.pass, true) {
+                true => vk::ImageLayout::UNDEFINED,
+                false => t.attachment.home,
+            };
+            t.barrier(old, t.layout)
+        }));
         if self.pass.resolving {
             away.extend(
                 (self.pass.resolves())
@@ -6283,11 +6331,11 @@ impl RenderCommandEncoder {
                     self.command,
                     &vk::DependencyInfo::default()
                         .memory_barriers(&earlier)
-                        .image_memory_barriers(&away),
+                        .image_memory_barriers(away.as_slice()),
                 );
             }
             building.count(Metric::PassStartBarriers);
-            building.count_by(Metric::HomeMoves, home_moves(&away));
+            building.count_by(Metric::HomeMoves, home_moves(away.as_slice()));
             self.opens_pass = false;
         }
     }
@@ -6434,16 +6482,18 @@ impl RenderCommandEncoder {
         // its renderings' for `RGB8_420_2P` (luma, then chroma).
         let begun = self.begun;
         let stored = |t: &Target| begun && t.ycbcr.as_deref().is_some_and(|y| y.store);
-        let mut back: Vec<vk::ImageMemoryBarrier2> = (self.pass.targets())
-            .filter(|t| !t.at_home && (t.moves() || stored(t)))
-            .filter(|t| !moved.iter().any(|m| m.hazard == t.texture.hazard_id()))
-            .map(|t| t.barrier(t.layout, t.attachment.home))
-            .chain(
-                moved
-                    .iter()
-                    .map(|m| layout_barrier(m.image, m.whole, looped, m.home)),
-            )
-            .collect();
+        let mut back = InlineBarriers::new();
+        back.extend(
+            (self.pass.targets())
+                .filter(|t| !t.at_home && (t.moves() || stored(t)))
+                .filter(|t| !moved.iter().any(|m| m.hazard == t.texture.hazard_id()))
+                .map(|t| t.barrier(t.layout, t.attachment.home))
+                .chain(
+                    moved
+                        .iter()
+                        .map(|m| layout_barrier(m.image, m.whole, looped, m.home)),
+                ),
+        );
         if self.pass.resolving {
             back.extend(
                 (self.pass.resolves())
@@ -6488,11 +6538,11 @@ impl RenderCommandEncoder {
                     self.command,
                     &vk::DependencyInfo::default()
                         .memory_barriers(&later)
-                        .image_memory_barriers(&back),
+                        .image_memory_barriers(back.as_slice()),
                 );
             }
             building.count(Metric::PassHomeBarriers);
-            building.count_by(Metric::HomeMoves, home_moves(&back));
+            building.count_by(Metric::HomeMoves, home_moves(back.as_slice()));
         }
         // A resolve into a resolve image copies its render area into the buffer's bytes, at the
         // texture's pitch, after the barrier that moved the image home; the barrier that orders
@@ -7295,7 +7345,6 @@ pub(crate) fn viewport_pixels(v: &Viewport, extent: [u32; 2]) -> [[u32; 2]; 2] {
     ]
 }
 
-
 /// Number of leading sRGB-encoded channels when `a` and `b` are 8-bit sRGB/UNORM twins with
 /// identical channel layout; `None` for any other pair.
 fn srgb_unorm_twin_channels(a: vk::Format, b: vk::Format) -> Option<usize> {
@@ -7897,5 +7946,39 @@ mod bounded_read_sampler_tests {
         // Constexpr-only sample (`sampler_mask == 0`) needs no runtime sampler lookup.
         let constexpr_bound = BoundedPixelRead::new(0, [2, 2], true, true, 0, 0);
         assert!(bounded_read_allows_samplers(&constexpr_bound, |_| None));
+    }
+}
+
+#[cfg(test)]
+mod inline_barriers_tests {
+    use super::{InlineBarriers, INLINE_BARRIERS};
+    use ash::vk;
+
+    #[test]
+    fn inline_and_spilled_preserve_order_without_losing_items() {
+        let mut buf = InlineBarriers::new();
+        assert!(buf.is_empty());
+        assert!(buf.as_slice().is_empty());
+
+        for i in 0..INLINE_BARRIERS as u32 {
+            let b = vk::ImageMemoryBarrier2::default().src_queue_family_index(i);
+            buf.push(b);
+        }
+        assert!(buf.spilled.is_none());
+        assert_eq!(buf.as_slice().len(), INLINE_BARRIERS);
+
+        // Spill past the stack capacity and keep pushing.
+        for i in INLINE_BARRIERS as u32..(INLINE_BARRIERS as u32 + 5) {
+            let b = vk::ImageMemoryBarrier2::default().src_queue_family_index(i);
+            buf.push(b);
+        }
+        assert!(buf.spilled.is_some());
+        let got: Vec<u32> = buf
+            .as_slice()
+            .iter()
+            .map(|b| b.src_queue_family_index)
+            .collect();
+        let want: Vec<u32> = (0..(INLINE_BARRIERS as u32 + 5)).collect();
+        assert_eq!(got, want);
     }
 }
